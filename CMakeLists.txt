@@ -18,7 +18,11 @@ endif()
 
 add_compile_options(-Wall -Wno-unused-variable -Wno-unused-function -fno-strict-aliasing)
 if(NOT WIN32)
-  add_compile_options(-fno-pie -mcmodel=small -fno-toplevel-reorder -fstack-reuse=none -Wno-unknown-pragmas -Wno-invalid-offsetof)
+  add_compile_options(-fno-pie -mcmodel=small -fno-strict-overflow -fno-toplevel-reorder -fstack-reuse=none -Wno-unknown-pragmas -Wno-invalid-offsetof)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Match tools/linux/build_linux.py: prevent GCC DSE/loop miscompiles on decompiled PS3 code
+    add_compile_options(-fno-tree-dse -fno-dse -fno-aggressive-loop-optimizations)
+  endif()
 endif()
 
 # Game data structures hold 32-bit addresses; the exe image (globals, functions) and the game arena must
@@ -110,8 +114,10 @@ endif()
 # a few struct layouts, selected with GOWC_GAME (1 or 2).
 foreach(G 1 2)
   if(WIN32)
+    # PC fix (issues #91, #99): GUI subsystem (-mwindows) hides the CMD console window on launch and lets
+    # Steam Big Picture restore controller focus cleanly on exit (opt-in GOWC_CONSOLE=1 in arena.cpp).
     add_executable(gow${G} ${ENGINE_SRC} ${GOW${G}_SRC} res/gow${G}.rc)
-    target_link_options(gow${G} PRIVATE ${GOWC_LINK_LOW} -static -Wl,--stack,8388608)
+    target_link_options(gow${G} PRIVATE ${GOWC_LINK_LOW} -mwindows -static -Wl,--stack,8388608)
   else()
     add_executable(gow${G} ${ENGINE_SRC} ${GOW${G}_SRC})
     target_link_options(gow${G} PRIVATE ${GOWC_LINK_LOW})
@@ -133,7 +139,7 @@ if(WIN32)
   if(GOWC_DEV_COPY)   # development builds look for updates only with GOWC_UPDATE_URL
     target_compile_definitions(gamesel PRIVATE GOWC_DEV_BUILD)
   endif()
-  target_link_options(gamesel PRIVATE ${GOWC_LINK_LOW} -static -Wl,--stack,8388608)
+  target_link_options(gamesel PRIVATE ${GOWC_LINK_LOW} -mwindows -static -Wl,--stack,8388608)
   set_target_properties(gamesel PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()
 

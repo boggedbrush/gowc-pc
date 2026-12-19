@@ -55,6 +55,18 @@ _SETTING_DEFS: list[tuple[str, int, int, int, tuple[str, ...]]] = [
         ("Native", "Quality", "Balanced", "Performance", "UltraPerformance"),
     ),
     ("Sharpness", 3, 0, 10, ()),
+    ("ShowFPS", 0, 0, 3, ()),
+    ("RenderHeight", 0, 0, 4320, ()),
+    ("CameraFov", 100, 75, 150, ()),
+    ("CameraDistance", 100, 80, 130, ()),
+    ("PhotoMode", 0, 0, 1, ()),
+    ("ControlPreset", 0, 0, 4, ("Classic", "ClassicPlus", "Modern", "Southpaw", "Custom")),
+    ("CustomButtons", 0x1AC688, 0, 0x1FFFFF, ()),
+    ("CustomFlags", 0, 0, 0xFF, ()),
+    ("VibrationStrength", 3, 0, 3, ("Light", "Original", "Strong", "Max")),
+    ("FpsPosition", 0, 0, 3, ("TopLeft", "TopRight", "BottomLeft", "BottomRight")),
+    ("FpsColor", 0, 0, 3, ("Gold", "White", "Green", "Cyan")),
+    ("ExperimentalCameraWarned", 0, 0, 1, ()),
 ]
 
 _SETTING_BY_LOWER: dict[str, tuple[str, int, int, int, tuple[str, ...]]] = {
@@ -246,6 +258,7 @@ class MockGame:
         self._window_h: int = self._settings["WindowHeight"]
         self._fullscreen: bool = bool(self._settings["Fullscreen"])
         self._focused: bool = True
+        self._icon_mode: str = "auto"
 
         # Debug variables
         self._vars: dict[str, dict[str, Any]] = {
@@ -254,6 +267,12 @@ class MockGame:
                 "value": 0,
                 "env": "GOWC_FIXED_STEP",
                 "help": "every game frame steps 1/60 s whatever its real length",
+            },
+            "fps_limit": {
+                "name": "fps_limit",
+                "value": 0,
+                "env": "GOWC_FPS_LIMIT",
+                "help": "frames shown a second at most (0: the port's own pacing; the runner sets 30)",
             },
             "mute_paused": {
                 "name": "mute_paused",
@@ -372,6 +391,7 @@ class MockGame:
             "input_mode": ("any", "toggle script-only input mode", self._cmd_input_mode),
             "settings_get": ("any", "read one or all PC settings", self._cmd_settings_get),
             "settings_set": ("any", "update a PC setting", self._cmd_settings_set),
+            "button_icons": ("any", "read or set the button prompts shown", self._cmd_button_icons),
             "var_list": ("any", "list runtime debug variables", self._cmd_var_list),
             "var_get": ("any", "get a runtime debug variable", self._cmd_var_get),
             "var_set": ("any", "set a runtime debug variable", self._cmd_var_set),
@@ -1438,6 +1458,21 @@ class MockGame:
                 self._settings["WindowHeight"] = self._window_h
             self._add_log_unlocked(f"setting {canon}={clamped}")
         return {"name": canon, "value": _setting_wire_value(canon, clamped)}
+
+    def _cmd_button_icons(self, req: dict[str, Any]) -> dict[str, Any]:
+        valid = ("auto", "xbox", "keyboard", "ps")
+        with self._lock:
+            if "mode" in req and req["mode"] is not None:
+                mode = str(req["mode"]).strip().lower()
+                if mode not in valid:
+                    raise _CommandError("mode must be auto, xbox, keyboard or ps")
+                self._icon_mode = mode
+            shown = "xbox" if self._icon_mode == "auto" else self._icon_mode
+            return {
+                "mode": self._icon_mode,
+                "shown": shown,
+                "env_override": "GOWC_ICON_MODE" in os.environ,
+            }
 
     def _cmd_var_list(self, _req: dict[str, Any]) -> dict[str, Any]:
         with self._lock:

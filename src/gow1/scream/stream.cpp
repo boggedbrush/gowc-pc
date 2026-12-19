@@ -1802,8 +1802,8 @@ s32 dec_open_mem(u32 base, s32* out) {
     return -2;
 }
 
-// @gow1 003f4df8 @gow2 0045f0c8  seek within a mem-range slot; returns offset from base, or -3
-s32 dec_seek_mem(u32 h, s64 off, s32 whence) {
+// @gow1 003f4df8 @gow2 0045f0c8  seek within a mem-range slot; returns offset from base, or -3 (s64 to match FileSeekFn)
+s64 dec_seek_mem(u32 h, s64 off, s32 whence) {
     u32* slot = dec_slot(h);
     const u32 base = slot[0];
     if (base == 0) return -3;
@@ -1827,7 +1827,7 @@ s32 dec_seek_mem(u32 h, s64 off, s32 whence) {
         return -3;
     }
     slot[1] = pos;
-    return s32(pos - base);
+    return s64(pos - base);
 }
 
 // @gow1 003f4ea8 @gow2 0045f178

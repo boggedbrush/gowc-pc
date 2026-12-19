@@ -4,6 +4,7 @@
 #pragma once
 #ifndef _WIN32
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -47,6 +48,8 @@ constexpr uint32_t kEventWindowFocusGained = 0x20Eu;
 constexpr uint32_t kEventWindowFocusLost = 0x20Fu;
 constexpr uint32_t kEventWindowCloseRequested = 0x210u;
 constexpr uint32_t kEventKeyDown = 0x300u;
+constexpr uint32_t kEventMouseMotion = 0x400u;
+constexpr uint32_t kEventMouseButtonDown = 0x401u;
 constexpr uint32_t kEventGamepadAdded = 0x653u;
 constexpr uint32_t kEventGamepadRemoved = 0x654u;
 
@@ -113,6 +116,8 @@ struct Api {
     bool (*PollEvent)(SDL_Event*) = nullptr;
     void (*PumpEvents)() = nullptr;
     const bool* (*GetKeyboardState)(int*) = nullptr;
+    bool (*HideCursor)() = nullptr;
+    bool (*ShowCursor)() = nullptr;
 
     SDL_JoystickID* (*GetGamepads)(int*) = nullptr;
     SDL_Gamepad* (*OpenGamepad)(SDL_JoystickID) = nullptr;
@@ -174,6 +179,10 @@ struct Api {
              load(GetAudioStreamQueued, "SDL_GetAudioStreamQueued") &&
              load(ResumeAudioStreamDevice, "SDL_ResumeAudioStreamDevice") &&
              load(DestroyAudioStream, "SDL_DestroyAudioStream");
+        if (ok) {
+            load(HideCursor, "SDL_HideCursor");
+            load(ShowCursor, "SDL_ShowCursor");
+        }
     }
 };
 
@@ -190,10 +199,14 @@ inline bool init_subsystem_locked(SDL_InitFlags flags) {
 }
 
 // Shared keyboard snapshot updated on the window/event thread, read lock-free from input_bindings.cpp.
-// Indexed by Win32 VK code (0..255).
-inline bool (&key_state())[256] {
-    static bool state[256] = {};
+// Indexed by Win32 VK code (0..255). Atomic bytes prevent cross-thread data races.
+inline std::atomic<uint8_t> (&key_state())[256] {
+    static std::atomic<uint8_t> state[256] = {};
     return state;
+}
+
+inline bool key_down(int vk) {
+    return vk > 0 && vk < 256 && key_state()[vk].load(std::memory_order_relaxed) != 0;
 }
 
 // Convert SDL3 USB-HID scancode table into Win32 VK_* key_state[] snapshot.
@@ -248,7 +261,8 @@ inline void update_key_state_from_sdl(const bool* sc, int num) {
     next[0x11] = next[0xA2] || next[0xA3];   // VK_CONTROL
     next[0x10] = next[0xA0] || next[0xA1];   // VK_SHIFT
     next[0x12] = next[0xA4] || next[0xA5];   // VK_MENU
-    std::memcpy(key_state(), next, sizeof next);
+    auto& dst = key_state();
+    for (int i = 0; i < 256; ++i) dst[i].store(next[i] ? 1u : 0u, std::memory_order_relaxed);
 }
 
 }  // namespace gowc::platform::sdl3

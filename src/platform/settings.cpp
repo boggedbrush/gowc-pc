@@ -39,7 +39,7 @@ constexpr Def kDefs[kKeyCount] = {
     {"Upscaler", 0, 0, 2},
     {"UpscaleMode", 1, 0, 4},
     {"Sharpness", 3, 0, 10},
-    {"ShowFPS", 0, 0, 1},
+    {"ShowFPS", 0, 0, 3},   // (issues #59, #79) 0 Off, 1 Small, 2 Medium, 3 Large
     {"RenderHeight", 0, 0, 4320},
     {"CameraFov", 100, 75, 150},
     {"CameraDistance", 100, 80, 130},
@@ -48,6 +48,9 @@ constexpr Def kDefs[kKeyCount] = {
     {"CustomButtons", 0x1ac688, 0, 0x1fffff},   // (each action on its own button: 0 1 2 3 4 5 6)
     {"CustomFlags", 0, 0, 0xff},
     {"VibrationStrength", 3, 0, 3},   // (PC feature) Max: the games' hits are short pulses, only felt on today's pads at Max
+    {"FpsPosition", 0, 0, 3},         // (PC feature, issue #79) TopLeft, TopRight, BottomLeft, BottomRight
+    {"FpsColor", 0, 0, 3},            // (PC feature, issue #79) Gold, White, Green, Cyan
+    {"ExperimentalCameraWarned", 0, 0, 1},   // (PC feature) 1: user acknowledged experimental camera/FOV pop-up
 };
 
 // values written by name
@@ -55,11 +58,15 @@ const char* const kUpscalerNames[] = {"Off", "DLSS", "FSR"};
 const char* const kUpscaleModeNames[] = {"Native", "Quality", "Balanced", "Performance", "UltraPerformance"};
 const char* const kControlPresetNames[] = {"Classic", "ClassicPlus", "Modern", "Southpaw", "Custom"};
 const char* const kVibrationStrengthNames[] = {"Light", "Original", "Strong", "Max"};
+const char* const kFpsPositionNames[] = {"TopLeft", "TopRight", "BottomLeft", "BottomRight"};
+const char* const kFpsColorNames[] = {"Gold", "White", "Green", "Cyan"};
 int value_count(Key k, const char* const** names) {
     if (k == kUpscaler) { *names = kUpscalerNames; return 3; }
     if (k == kUpscaleMode) { *names = kUpscaleModeNames; return 5; }
     if (k == kControlPreset) { *names = kControlPresetNames; return 5; }
     if (k == kVibrationStrength) { *names = kVibrationStrengthNames; return 4; }
+    if (k == kFpsPosition) { *names = kFpsPositionNames; return 4; }
+    if (k == kFpsColor) { *names = kFpsColorNames; return 4; }
     return 0;
 }
 // a value as written: a name (any case; DLAA / NativeAA also stand for Native) or a number

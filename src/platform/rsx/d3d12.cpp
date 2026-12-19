@@ -1986,6 +1986,14 @@ float4 ps_x32f(float4 p : SV_Position) : SV_Target { return float4(asfloat(word(
         }
         memcpy(cb.attr_default, attr_default, sizeof attr_default);
         for (int k = 0; k < 4; k++) { cb.vp_scale[k] = regf(M_VIEWPORT_SCALE + 4 * k); cb.vp_offset[k] = regf(M_VIEWPORT_OFFSET + 4 * k); }
+        // PC fix (issue #104): the games add +0.5 logical px to vp_offset (render_target.cpp) so [-1, 1] quads cover
+        // [0.5, w + 0.5]. On scaled targets (RenderScale > 1, 1080p RenderHeight, MSAA), that +0.5 scales to >0.5
+        // physical px and leaves column 0 / row 0 unrasterized under D3D12's top-left fill rule, exposing GOW1's
+        // 0xff800080 magenta legal-screen clear as a 1 px purple border. Keep the half-pixel bias in physical pixels.
+        if (bound_w > bound_lw && std::fabs((cb.vp_offset[0] - std::fabs(cb.vp_scale[0])) - 0.5f) < 1e-3f)
+            cb.vp_offset[0] -= 0.5f - 0.499f * (float(bound_lw) / float(bound_w));
+        if (bound_h > bound_lh && std::fabs((cb.vp_offset[1] - std::fabs(cb.vp_scale[1])) - 0.5f) < 1e-3f)
+            cb.vp_offset[1] -= 0.5f - 0.499f * (float(bound_lh) / float(bound_h));
         // (the vertex program's window position is in pixels: 1 / the clip size; the fragment position is the
         // sample's: the targets' height for the origin flip)
         cb.surf[0] = float(bound_w); cb.surf[1] = float(bound_h); cb.surf[2] = 1.0f / bound_lw; cb.surf[3] = 1.0f / bound_lh;

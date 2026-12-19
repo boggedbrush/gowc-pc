@@ -31,6 +31,15 @@ LONG_PTR g_saved_style = 0;
 std::atomic<MessageHook> g_hooks[8];
 std::atomic<void (*)()> g_close{nullptr};
 bool g_offscreen = false;   // PC harness: set once by window_thread before the window exists (see offscreen())
+// PC feature (issue #106): auto-hide mouse cursor over client area on launch and after 2 s of inactivity
+constexpr UINT_PTR kCursorHideTimer = 1;
+constexpr UINT kCursorHideMs = 2000;
+HCURSOR g_arrow_cursor = nullptr;
+bool g_cursor_hidden = true;
+bool g_have_mouse_pos = false;
+LPARAM g_last_mouse_pos = 0;
+// PC feature (issue #79): F3 remembers the last non-zero ShowFPS size (1..3)
+int g_last_fps_mode = 1;
 
 // PC harness (no PS3 counterpart): where an off-screen window goes, just right of every monitor, so no part of it
 // is ever on a screen. Asked again on every move, in case monitors came or went.
@@ -165,16 +174,56 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             settings::set(settings::kFullscreen, g_fullscreen.load() ? 1 : 0);
             return 0;
         }
-        if (w == VK_F3 && !(l & (1 << 30))) {   // (issue #59) the frame rate counter on / off
-            settings::set(settings::kShowFps, settings::get(settings::kShowFps) ? 0 : 1);
+        if (w == VK_F3 && !(l & (1 << 30))) {   // (issues #59, #79) the frame rate counter on / off
+            const int cur = settings::get(settings::kShowFps);
+            if (cur > 0) g_last_fps_mode = cur;
+            settings::set(settings::kShowFps, cur > 0 ? 0 : g_last_fps_mode);
+            return 0;
+        }
+        break;
+    case WM_SETCURSOR:
+        // PC feature (issue #106): keep cursor hidden inside the game viewport until the mouse moves
+        if (!g_offscreen && LOWORD(l) == HTCLIENT && g_cursor_hidden) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (!g_offscreen) {
+            if (!g_have_mouse_pos) {
+                g_have_mouse_pos = true;
+                g_last_mouse_pos = l;
+            } else if (l != g_last_mouse_pos) {
+                g_last_mouse_pos = l;
+                if (g_cursor_hidden) {
+                    g_cursor_hidden = false;
+                    SetCursor(g_arrow_cursor);
+                }
+                SetTimer(h, kCursorHideTimer, kCursorHideMs, nullptr);
+            }
+        }
+        break;
+    case WM_TIMER:
+        if (w == kCursorHideTimer) {
+            KillTimer(h, kCursorHideTimer);
+            g_cursor_hidden = true;
+            POINT pt{};
+            if (GetCursorPos(&pt) && WindowFromPoint(pt) == h) {
+                RECT cr{};
+                GetClientRect(h, &cr);
+                ScreenToClient(h, &pt);
+                if (PtInRect(&cr, pt)) SetCursor(nullptr);
+            }
             return 0;
         }
         break;
     case WM_SETFOCUS:
         g_focus = true;
+        if (!g_offscreen && !g_cursor_hidden) SetTimer(h, kCursorHideTimer, kCursorHideMs, nullptr);
         break;
     case WM_KILLFOCUS:
         g_focus = false;
+        KillTimer(h, kCursorHideTimer);
         break;
     case WM_ERASEBKGND:
         return 1;   // the renderer paints everything
@@ -195,7 +244,8 @@ void window_thread(uint32_t width, uint32_t height) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wndproc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+    g_arrow_cursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+    wc.hCursor = g_arrow_cursor;
     wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = L"SuperMedoGoWC";
@@ -482,7 +532,15 @@ void window_thread(uint32_t width, uint32_t height) {
     gowc::log("[window] SDL3 Vulkan window created %ux%u\n", g_w.load(), g_h.load());
 
     sdl3::SDL_Gamepad* gp = nullptr;
-    bool prev_f11 = false, prev_alt_enter = false;
+    bool prev_f11 = false, prev_alt_enter = false, prev_f3 = false;
+    int last_fps_mode = settings::get(settings::kShowFps) > 0 ? settings::get(settings::kShowFps) : 1;
+    // PC feature (issue #106): hide mouse cursor on game launch, reveal on motion, re-hide after 2 s idle
+    bool cursor_hidden = false;
+    auto last_mouse_move = std::chrono::steady_clock::now();
+    if (s.HideCursor) {
+        s.HideCursor();
+        cursor_hidden = true;
+    }
     for (;;) {
         sdl3::SDL_Event ev{};
         while (s.PollEvent(&ev)) {
@@ -510,26 +568,49 @@ void window_thread(uint32_t width, uint32_t height) {
                 }
             } else if (ev.type == sdl3::kEventWindowFocusGained) {
                 g_focus = true;
+                if (!cursor_hidden) last_mouse_move = std::chrono::steady_clock::now();
             } else if (ev.type == sdl3::kEventWindowFocusLost) {
                 g_focus = false;
+                if (cursor_hidden && s.ShowCursor) {
+                    s.ShowCursor();
+                    cursor_hidden = false;
+                }
+            } else if (ev.type == sdl3::kEventMouseMotion || ev.type == sdl3::kEventMouseButtonDown) {
+                last_mouse_move = std::chrono::steady_clock::now();
+                if (cursor_hidden && s.ShowCursor) {
+                    s.ShowCursor();
+                    cursor_hidden = false;
+                }
             } else if (ev.type == sdl3::kEventGamepadRemoved) {
                 if (gp) { s.CloseGamepad(gp); gp = nullptr; }
             }
         }
+        if (!cursor_hidden && g_focus.load() && s.HideCursor &&
+            std::chrono::steady_clock::now() - last_mouse_move >= std::chrono::seconds(2)) {
+            s.HideCursor();
+            cursor_hidden = true;
+        }
         int num_keys = 0;
         const bool* ks = s.GetKeyboardState(&num_keys);
         sdl3::update_key_state_from_sdl(ks, num_keys);
-        // Fullscreen toggle on F11 or Alt+Enter
-        const bool f11 = sdl3::key_state()[VK_F11];
-        const bool alt_enter = sdl3::key_state()[VK_MENU] && sdl3::key_state()[VK_RETURN];
+        // Fullscreen toggle on F11 or Alt+Enter; FPS counter toggle on F3 (matches Win32 wndproc)
+        const bool f11 = sdl3::key_down(VK_F11);
+        const bool alt_enter = sdl3::key_down(VK_MENU) && sdl3::key_down(VK_RETURN);
+        const bool f3 = sdl3::key_down(VK_F3);
         if ((f11 && !prev_f11) || (alt_enter && !prev_alt_enter)) {
             const bool next_fs = !g_fullscreen.load();
             s.SetWindowFullscreen(w, next_fs);
             g_fullscreen = next_fs;
             settings::set(settings::kFullscreen, next_fs ? 1 : 0);
         }
+        if (f3 && !prev_f3) {
+            const int cur = settings::get(settings::kShowFps);
+            if (cur > 0) last_fps_mode = cur;
+            settings::set(settings::kShowFps, cur > 0 ? 0 : last_fps_mode);
+        }
         prev_f11 = f11;
         prev_alt_enter = alt_enter;
+        prev_f3 = f3;
 
         poll_sdl_gamepad(s, gp);
 
@@ -599,9 +680,12 @@ void set_fullscreen(bool on) {
 }
 
 void set_window_size(uint32_t width, uint32_t height) {
-    g_w = width ? width : 1;
-    g_h = height ? height : 1;
-    if (!g_win.load()) return;
+    if (!g_win.load()) {
+        g_w = width ? width : 1;
+        g_h = height ? height : 1;
+        return;
+    }
+    // Let window_thread apply SetWindowSize and read back physical pixel size via GetWindowSizeInPixels
     std::lock_guard lk(g_cmd_lock);
     g_pending_w = width;
     g_pending_h = height;

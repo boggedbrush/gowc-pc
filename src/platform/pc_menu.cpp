@@ -37,8 +37,8 @@ constexpr auto kGuardMax = std::chrono::seconds(1);   // (issue #80) the close g
 // inputs, then the controls key, reset, close
 constexpr int kIconRow = 0, kUpsRow = 1, kUpsModeRow = 2, kSharpRow = 3, kFovRow = 4, kDistRow = 5,
               kDispRow = 6, kWinRow = 7, kResRow = 8, kVsyncRow = 9, kFpsRow = 10, kMaxFpsRow = 11, kAaRow = 12,
-              kTexRow = 13, kVibRow = 14, kAudioRow = 15,
-              kFirstAction = 16, kKeyRow = kFirstAction + bd::kActionCount,
+              kTexRow = 13, kVibRow = 14, kAudioRow = 15, kShowFpsRow = 16, kFpsPosRow = 17, kFpsColorRow = 18,
+              kFirstAction = 19, kKeyRow = kFirstAction + bd::kActionCount,
               kResetRow = kKeyRow + 1, kCloseRow = kResetRow + 1, kExtraRow = kCloseRow + 1, kExtraMax = 4,
               kTrophyRow = kExtraRow + kExtraMax, kRows = kTrophyRow + 1;
 constexpr int kVisible = 11;   // list lines shown at once
@@ -74,7 +74,7 @@ void cam_step(int row, int dir) { st::set(cam_key(row), st::get(cam_key(row)) + 
 // (PC feature, k20) the display and game rows (settings.ini Fullscreen, WindowWidth / WindowHeight, RenderScale /
 // RenderHeight, VSync, UnlockedFPS, MaxFPS, AntiAliasing, TextureFilter, Vibration, BackgroundAudio). They apply at
 // once; the texture filter only to the samplers the renderer makes from then on (all of them at the next start).
-bool game_row(int row) { return row >= kDispRow && row <= kAudioRow; }
+bool game_row(int row) { return row >= kDispRow && row <= kFpsColorRow; }
 struct WinSize { int w, h; };
 constexpr WinSize kSizes[] = {{1280, 720}, {1280, 800}, {1920, 1080}, {2560, 1440}, {3440, 1440}, {3840, 2160}};
 constexpr int kSizeCount = int(sizeof kSizes / sizeof kSizes[0]);
@@ -140,6 +140,9 @@ void game_step(int row, int dir, int& win_idx) {
         break;
     }
     case kAudioRow: toggle(st::kBackgroundAudio); break;
+    case kShowFpsRow: st::set(st::kShowFps, (st::get(st::kShowFps) + dir + 4) % 4); break;
+    case kFpsPosRow: st::set(st::kFpsPosition, (st::get(st::kFpsPosition) + dir + 4) % 4); break;
+    case kFpsColorRow: st::set(st::kFpsColor, (st::get(st::kFpsColor) + dir + 4) % 4); break;
     default: break;
     }
 }
@@ -152,7 +155,7 @@ std::vector<int> rows_of(int mode) {
     if (mode == kModeSettings) {
         // (k20) display first, then the picture, the frame rate, the camera, the rest
         for (int i : {kDispRow, kWinRow, kResRow, kUpsRow, kUpsModeRow, kSharpRow, kAaRow, kTexRow, kVsyncRow, kFpsRow,
-                      kMaxFpsRow, kFovRow, kDistRow, kVibRow, kAudioRow})
+                      kMaxFpsRow, kShowFpsRow, kFpsPosRow, kFpsColorRow, kFovRow, kDistRow, kVibRow, kAudioRow})
             r.push_back(i);
         if (trophies::loaded()) r.push_back(kTrophyRow);   // (PC feature: the game's trophies, once its set is read)
         for (int i = 0; i < g_extra_count; ++i)
@@ -186,6 +189,11 @@ struct State {
     Clock::time_point guard_start;   // (issue #80) when the guard began: it ends after kGuardMax at the latest
     int win_idx = -1;         // (k20) the window size picked on the Window size row since the screen opened
     int tsel = 0, ttop = 0;   // (PC feature) the Trophies page: the trophy selected, the first one shown
+    // (PC feature) one-time modal pop-up when trying to change experimental camera/FOV settings
+    bool exp_popup = false;
+    int exp_sel = 0;          // 0 I Understand, 1 Cancel
+    int exp_row = -1;         // pending row (kFovRow / kDistRow)
+    int exp_dir = 0;          // -1 left, +1 right, 0 wrap-step (Enter/Cross)
 };
 std::mutex g_lock;
 State g;
@@ -283,8 +291,33 @@ void close_menu() {
     g.open = false;
     g.capture = 0;
     g.ask = -1;
+    g.exp_popup = false;
+    g.exp_row = -1;
+    g.exp_dir = 0;
     g.guard = 1;
     g.guard_start = Clock::now();
+}
+
+void apply_exp_row(int row, int dir) {
+    if (dir != 0) {
+        cam_step(row, dir);
+    } else {
+        const st::Key k = cam_key(row);
+        const int hi = row == kFovRow ? 150 : 130, lo = row == kFovRow ? 75 : 80;
+        const int cur = st::get(k);
+        st::set(k, cur + 5 > hi ? lo : cur + 5);
+    }
+}
+
+void request_exp_change(int row, int dir) {
+    if (st::get(st::kExperimentalWarned)) {
+        apply_exp_row(row, dir);
+        return;
+    }
+    g.exp_popup = true;
+    g.exp_sel = 0;
+    g.exp_row = row;
+    g.exp_dir = dir;
 }
 
 // a key bound by the capture: the generic Shift / Ctrl / Alt codes are left for their left / right ones
@@ -340,6 +373,21 @@ void run(const bd::RawPad* p, bool focused) {
         return;
     }
     const Nav e = g_edges.step(raw);
+    if (g.exp_popup) {
+        if (e.left || e.right || e.up || e.down) g.exp_sel = 1 - g.exp_sel;
+        if (e.back || e.menu) {
+            g.exp_popup = false;
+            return;
+        }
+        if (e.ok) {
+            if (g.exp_sel == 0 && g.exp_row >= kFovRow && g.exp_row <= kDistRow) {
+                st::set(st::kExperimentalWarned, 1);
+                apply_exp_row(g.exp_row, g.exp_dir);
+            }
+            g.exp_popup = false;
+        }
+        return;
+    }
     if (g.mode == kModeTrophies) {   // (PC feature) the trophy list: up / down (left / right a page), Back to PC Settings
         const int n = trophies::count();
         if (e.menu) {
@@ -381,7 +429,7 @@ void run(const bd::RawPad* p, bool focused) {
     } else if (g.sel >= kUpsRow && g.sel <= kSharpRow && (e.left || e.right)) {
         ups_step(g.sel, e.right ? 1 : -1);
     } else if (g.sel >= kFovRow && g.sel <= kDistRow && (e.left || e.right)) {
-        cam_step(g.sel, e.right ? 1 : -1);
+        request_exp_change(g.sel, e.right ? 1 : -1);
     } else if (game_row(g.sel) && (e.left || e.right)) {
         game_step(g.sel, e.right ? 1 : -1, g.win_idx);
     } else if (action_row) {
@@ -400,6 +448,8 @@ void run(const bd::RawPad* p, bool focused) {
             bd::set_icon_mode((bd::icon_mode() + 1) % 4);
         } else if (g.sel >= kUpsRow && g.sel <= kSharpRow) {
             ups_step(g.sel, 1);
+        } else if (g.sel >= kFovRow && g.sel <= kDistRow) {   // (PC feature: Enter/Cross steps camera rows too)
+            request_exp_change(g.sel, 0);
         } else if (game_row(g.sel)) {
             game_step(g.sel, 1, g.win_idx);
         } else if (action_row) {
@@ -420,6 +470,7 @@ void run(const bd::RawPad* p, bool focused) {
                     // (k20) every other row of the screen too, the window size and fullscreen last
                     for (st::Key key : {st::kUpscaler, st::kUpscaleMode, st::kSharpness, st::kRenderHeight,
                                         st::kRenderScale, st::kVSync, st::kUnlockedFps, st::kMaxFps,
+                                        st::kShowFps, st::kFpsPosition, st::kFpsColor, st::kExperimentalWarned,
                                         st::kAntiAliasing, st::kTextureFilter, st::kVibration, st::kVibrationStrength, st::kBackgroundAudio,
                                         st::kFullscreen})
                         st::set(key, st::default_value(key));
@@ -660,13 +711,17 @@ void draw(ui::Canvas& c) {
         } else if (game_row(row)) {   // (PC feature, k20) the display and game rows
             static const char* const kNames[] = {"Display mode", "Window size", "Resolution", "VSync", "Frame rate",
                                                  "Max FPS", "Anti-aliasing", "Texture filtering", "Vibration",
-                                                 "Background audio"};
+                                                 "Background audio", "FPS counter", "FPS position", "FPS color"};
             static const char* const kTex[3] = {"Game's own", "8x", "16x"};   // (anisotropic)
+            static const char* const kFpsSize[4] = {"Off", "Small", "Medium", "Large"};
+            static const char* const kFpsPos[4] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+            static const char* const kFpsCol[4] = {"Gold", "White", "Green", "Cyan"};
             const bool ups_on = ups_shown() != 0, unlocked = st::fps_unlocked(), full = st::get(st::kFullscreen) != 0;
+            const bool fps_on = st::get(st::kShowFps) != 0;
             // (dim: the row does nothing now. Resolution and anti-aliasing with an upscaler on, Max FPS at 60, the
-            // window size in fullscreen; they can still be set)
+            // window size in fullscreen, FPS position/color when FPS counter is off; they can still be set)
             const bool dim = ((row == kResRow || row == kAaRow) && ups_on) || (row == kMaxFpsRow && !unlocked) ||
-                             (row == kWinRow && full);
+                             (row == kWinRow && full) || ((row == kFpsPosRow || row == kFpsColorRow) && !fps_on);
             const float wn = text(c, c_name, y, kNames[row - kDispRow], 22 * k, dim ? kDim : ts, 0);
             char v[64];
             switch (row) {
@@ -693,15 +748,18 @@ void draw(ui::Canvas& c) {
                 std::snprintf(v, sizeof v, "<  %s  >", st::get(st::kVibration) ? kVib[std::clamp(st::get(st::kVibrationStrength), 0, 3)] : "Off");
                 break;
             }
+            case kShowFpsRow: std::snprintf(v, sizeof v, "<  %s  >", kFpsSize[std::clamp(st::get(st::kShowFps), 0, 3)]); break;
+            case kFpsPosRow: std::snprintf(v, sizeof v, "<  %s  >", kFpsPos[std::clamp(st::get(st::kFpsPosition), 0, 3)]); break;
+            case kFpsColorRow: std::snprintf(v, sizeof v, "<  %s  >", kFpsCol[std::clamp(st::get(st::kFpsColor), 0, 3)]); break;
             default: std::snprintf(v, sizeof v, "<  %s  >", st::get(st::kBackgroundAudio) ? "On" : "Muted"); break;
             }
             text(c, c_k2 + 60 * k, y, v, 22 * k, dim ? kDim : selr ? kSelected : kGold, 1);
-            const char* note = row == kResRow && ups_on ? "upscaler on" : row == kTexRow ? "anisotropic, next start" : nullptr;
+            const char* note = row == kResRow && ups_on ? "upscaler on" : row == kTexRow ? "anisotropic, next start" : row == kShowFpsRow ? "F3 toggles" : nullptr;
             if (note) text(c, c_name + wn + 14 * k, y, note, 14 * k, kDim, 0);
         } else if (row >= kFovRow && row <= kDistRow) {   // (PC feature) the camera
             const int v = st::get(cam_key(row));
             const float wn = text(c, c_name, y, row == kFovRow ? "Field of view" : "Camera distance", 22 * k, ts, 0);
-            text(c, c_name + wn + 14 * k, y, "gameplay camera", 14 * k, kDim, 0);
+            text(c, c_name + wn + 14 * k, y, "experimental", 14 * k, kGold, 0);
             char val[48];
             std::snprintf(val, sizeof val, v == 100 ? "<  %d%% (game)  >" : "<  %d%%  >", v);
             text(c, c_k2 + 60 * k, y, val, 22 * k, selr ? kSelected : kGold, 1);
@@ -789,6 +847,38 @@ void draw(ui::Canvas& c) {
     if (binds) hint(bd::kPadY, "Del", "Clear");   // (only a binding clears)
     hint(bd::kPadB, "Esc", s.capture ? "Cancel (Esc)" : "Back");
     text(c, x1 - 70 * k, hy, "Saved in settings.ini", 14 * k, kDim, 2);
+
+    // PC feature: modal confirmation pop-up before changing experimental camera/FOV settings
+    if (s.exp_popup) {
+        fill(c, 0, 0, float(c.w), float(c.h), Rgba{0, 0, 0, 0.65f});
+        const float mx0 = cx - 390 * k, mx1 = cx + 390 * k;
+        const float my0 = float(c.h) * 0.5f - 175 * k, my1 = float(c.h) * 0.5f + 175 * k;
+        panel(c, mx0, my0, mx1, my1);
+        text(c, cx, my0 + 40 * k, "Experimental Setting", 28 * k, kTitle, 1);
+        rule(c, mx0 + 44 * k, mx1 - 44 * k, my0 + 68 * k);
+        text(c, cx, my0 + 106 * k, "Camera, FOV, and aspect overrides are experimental", 17 * k, kTitle, 1);
+        text(c, cx, my0 + 132 * k, "and alter the game's original framing and look.", 17 * k, kTitle, 1);
+        text(c, cx, my0 + 168 * k, "Not every scene has been tested - visual bugs or", 16 * k, kDim, 1);
+        text(c, cx, my0 + 192 * k, "clipping may occur. Consider yourself warned!", 16 * k, kGold, 1);
+        text(c, cx, my0 + 228 * k, "Please report any issues you find on GitHub:", 15 * k, kDim, 1);
+        text(c, cx, my0 + 252 * k, "github.com/Supermedo/gowc-pc/issues", 16 * k, kGold, 1);
+        rule(c, mx0 + 44 * k, mx1 - 44 * k, my1 - 68 * k);
+        const float by = my1 - 35 * k;
+        const float bx[2] = {cx - 155 * k, cx + 155 * k};
+        const char* const blbl[2] = {"I Understand", "Cancel"};
+        for (int b = 0; b < 2; ++b) {
+            const bool active = (s.exp_sel == b);
+            const float bw = 128 * k, bh = 20 * k;
+            if (active) {
+                fill(c, bx[b] - bw, by - bh, bx[b] + bw, by + bh, Rgba{0.86f, 0.68f, 0.34f, 0.16f});
+                fill(c, bx[b] - bw, by - bh, bx[b] + bw, by - bh + 2 * k, Rgba{0.95f, 0.78f, 0.38f, 1});
+                fill(c, bx[b] - bw, by + bh - 2 * k, bx[b] + bw, by + bh, Rgba{0.95f, 0.78f, 0.38f, 1});
+                fill(c, bx[b] - bw, by - bh, bx[b] - bw + 2 * k, by + bh, Rgba{0.95f, 0.78f, 0.38f, 1});
+                fill(c, bx[b] + bw - 2 * k, by - bh, bx[b] + bw, by + bh, Rgba{0.95f, 0.78f, 0.38f, 1});
+            }
+            text(c, bx[b], by, blbl[b], 20 * k, active ? kSelected : kGold, 1);
+        }
+    }
 }
 
 }  // namespace gowc::platform::pc_menu

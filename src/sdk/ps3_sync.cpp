@@ -11,6 +11,7 @@
 #include "platform/linux_compat.h"
 #endif
 
+#include <atomic>
 #include <condition_variable>
 #include <string>
 #include <tuple>
@@ -49,8 +50,12 @@ __asm__(
     ".globl gowc_call_on_stack\n"
     ".type gowc_call_on_stack, @function\n"
     "gowc_call_on_stack:\n"
+    ".cfi_startproc\n"
     "    pushq %rbp\n"
+    ".cfi_def_cfa_offset 16\n"
+    ".cfi_offset 6, -16\n"
     "    movq %rsp, %rbp\n"
+    ".cfi_def_cfa_register 6\n"
     "    movq %rdx, %rsp\n"
     "    andq $-16, %rsp\n"
     "    movq %rdi, %rax\n"
@@ -58,7 +63,9 @@ __asm__(
     "    callq *%rax\n"
     "    movq %rbp, %rsp\n"
     "    popq %rbp\n"
+    ".cfi_def_cfa 7, 8\n"
     "    retq\n"
+    ".cfi_endproc\n"
     ".size gowc_call_on_stack, .-gowc_call_on_stack\n");
 #endif
 
@@ -88,22 +95,42 @@ struct LwCond {
     u64 signals = 0;   // generation counter; waiters leave when it moves past their ticket
 };
 
+// Lock-free chunked table so mutex_of/cond_of lookups never race concurrent emplace_back
+// (libstdc++ std::deque::emplace_back can reallocate its internal map array while readers index it).
+template <class T>
+struct StableTable {
+    static constexpr size_t kChunkShift = 8;
+    static constexpr size_t kChunkSize = 1u << kChunkShift;   // 256 per chunk
+    static constexpr size_t kMaxChunks = 1024;                // up to 262,144 primitives
+    std::atomic<T*> chunks[kMaxChunks]{};
+    std::atomic<u32> count{0};
+
+    u32 alloc_new() {   // caller holds g_table_lock
+        const u32 idx = count.load(std::memory_order_relaxed);
+        const size_t ci = idx >> kChunkShift;
+        if (ci >= kMaxChunks) gowc::fatal("ps3 sync table exhausted (%u entries)", idx);
+        if (!chunks[ci].load(std::memory_order_relaxed))
+            chunks[ci].store(new T[kChunkSize](), std::memory_order_release);
+        count.store(idx + 1, std::memory_order_release);
+        return idx + 1;
+    }
+
+    T* get(u64 index) const {
+        const u32 n = count.load(std::memory_order_acquire);
+        if (index == 0 || index > n) return nullptr;
+        const u32 z = u32(index - 1);
+        T* chunk = chunks[z >> kChunkShift].load(std::memory_order_acquire);
+        return chunk ? &chunk[z & (kChunkSize - 1)] : nullptr;
+    }
+};
+
 std::mutex g_table_lock;
-std::deque<LwMutex> g_mutexes;   // deque: stable addresses
-std::deque<LwCond> g_conds;
+StableTable<LwMutex> g_mutexes;
+StableTable<LwCond> g_conds;
 std::deque<u32> g_free_mutex, g_free_cond;
 
-LwMutex* mutex_of(sys_lwmutex_t* m) {
-    u64 i = m->lock_var;
-    if (i == 0 || i > g_mutexes.size()) return nullptr;
-    return &g_mutexes[size_t(i - 1)];
-}
-
-LwCond* cond_of(sys_lwcond_t* c) {
-    u32 i = c->lwcond_queue;
-    if (i == 0 || i > g_conds.size()) return nullptr;
-    return &g_conds[i - 1];
-}
+LwMutex* mutex_of(sys_lwmutex_t* m) { return m ? g_mutexes.get(u64(m->lock_var)) : nullptr; }
+LwCond* cond_of(sys_lwcond_t* c) { return c ? g_conds.get(u32(c->lwcond_queue)) : nullptr; }
 
 // lock with optional timeout (0 = wait forever, like the PS3)
 s32 lock(LwMutex* mx, u64 timeout_us) {
@@ -166,6 +193,7 @@ struct ThreadStart {
     u64 arg;
     std::string name;
     u32 stack_bytes;
+    bool joinable = true;
     u8* stack_lo = nullptr;
     u8* stack_hi = nullptr;
 };
@@ -180,7 +208,13 @@ void thread_body(void* p) {
         exit_value = e.value;
     }
     std::lock_guard lk(g_thread_lock);
-    g_thread_exit_values[a->tid] = exit_value;
+    // Erase host tid mapping on exit so reused pthread_t handles never inherit a stale PS3 thread id
+    g_thread_ids.erase(current_host_tid());
+    if (a->joinable) {
+        g_thread_exit_values[a->tid] = exit_value;
+    } else {
+        g_thread_prios.erase(a->tid);
+    }
 }
 
 u64 self_id() {
@@ -209,10 +243,9 @@ s32 sys_lwmutex_create(sys_lwmutex_t* m, const sys_lwmutex_attribute_t* attr) {
         index = g_free_mutex.front();
         g_free_mutex.pop_front();
     } else {
-        g_mutexes.emplace_back();
-        index = u32(g_mutexes.size());
+        index = g_mutexes.alloc_new();
     }
-    LwMutex& mx = g_mutexes[index - 1];
+    LwMutex& mx = *g_mutexes.get(index);
     mx.owner = 0;
     mx.count = 0;
     mx.recursive = (u32(attr->recursive) & SYS_SYNC_RECURSIVE) != 0;
@@ -272,10 +305,9 @@ s32 sys_lwcond_create(sys_lwcond_t* c, sys_lwmutex_t* m, const sys_lwcond_attrib
         index = g_free_cond.front();
         g_free_cond.pop_front();
     } else {
-        g_conds.emplace_back();
-        index = u32(g_conds.size());
+        index = g_conds.alloc_new();
     }
-    g_conds[index - 1].mutex_index = u32(u64(m->lock_var));
+    g_conds.get(index)->mutex_index = u32(u64(m->lock_var));
     c->lwmutex = m;
     c->lwcond_queue = index;
     return CELL_OK;
@@ -323,6 +355,7 @@ s32 sys_lwcond_signal(sys_lwcond_t* c) {
     LwCond* cv = cond_of(c);
     if (!cv) return CELL_ESRCH;
     LwMutex* mx = mutex_of(c->lwmutex);
+    if (!mx) return CELL_ESRCH;
     {
         std::lock_guard lk(mx->m);
         cv->signals++;
@@ -336,6 +369,7 @@ s32 sys_lwcond_signal_all(sys_lwcond_t* c) {
     LwCond* cv = cond_of(c);
     if (!cv) return CELL_ESRCH;
     LwMutex* mx = mutex_of(c->lwmutex);
+    if (!mx) return CELL_ESRCH;
     {
         std::lock_guard lk(mx->m);
         cv->signals++;
@@ -345,12 +379,14 @@ s32 sys_lwcond_signal_all(sys_lwcond_t* c) {
 }
 
 // @sdk sys_ppu_thread_create
-s32 sys_ppu_thread_create(be<u64>* thread_id, sys_ppu_thread_entry entry, u64 arg, s32 prio, u32 stacksize, u64,
+s32 sys_ppu_thread_create(be<u64>* thread_id, sys_ppu_thread_entry entry, u64 arg, s32 prio, u32 stacksize, u64 flags,
                           const char* name) {
+    const bool joinable = (flags & 1u) != 0;   // SYS_PPU_THREAD_CREATE_JOINABLE = 1
     u64 id;
     {
         std::lock_guard lk(g_thread_lock);
         id = g_next_thread_id++;
+        g_thread_prios[id] = prio;
     }
     if (thread_id) *thread_id = id;
     std::string nm = name ? name : "";
@@ -383,43 +419,60 @@ s32 sys_ppu_thread_create(be<u64>* thread_id, sys_ppu_thread_entry entry, u64 ar
             delete a;
             return 0;
         },
-        new ThreadStart{id, entry, arg, nm, stack_bytes}, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!h) return CELL_EINVAL;
-#else
-    pthread_t h{};
-    auto* ts = new ThreadStart{id, entry, arg, nm, stack_bytes};
-    if (::pthread_create(
-            &h, nullptr,
-            [](void* p) -> void* {
-                auto* a = static_cast<ThreadStart*>(p);
-                if (!a->name.empty()) gowc::linux_compat::set_thread_name(a->name.c_str());
-                {
-                    std::lock_guard lk(g_thread_lock);
-                    g_thread_ids[current_host_tid()] = a->tid;
-                }
-                u8* stack = static_cast<u8*>(gowc::arena::alloc_block(a->stack_bytes, 0x10000));
-                a->stack_lo = stack;
-                a->stack_hi = stack + a->stack_bytes;
-                g_arena_stack_lo = reinterpret_cast<uintptr_t>(a->stack_lo);
-                g_arena_stack_hi = reinterpret_cast<uintptr_t>(a->stack_hi);
-                gowc_call_on_stack(thread_body, a, a->stack_hi - 64);
-                g_arena_stack_lo = 0;
-                g_arena_stack_hi = 0;
-                gowc::arena::free_block(stack);
-                delete a;
-                return nullptr;
-            },
-            ts) != 0) {
-        delete ts;
+        new ThreadStart{id, entry, arg, nm, stack_bytes, joinable}, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) {
+        std::lock_guard lk(g_thread_lock);
+        g_thread_prios.erase(id);
         return CELL_EINVAL;
     }
-#endif
-    {
+    if (joinable) {
         std::lock_guard lk(g_thread_lock);
         g_thread_handles[id] = h;
-        g_thread_prios[id] = prio;
+    } else {
+        CloseHandle(h);
     }
-    gowc::log("[ps3] thread %llx '%s' created\n", (unsigned long long)id, nm.c_str());
+#else
+    pthread_t h{};
+    pthread_attr_t attr;
+    ::pthread_attr_init(&attr);
+    if (!joinable) ::pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    auto* ts = new ThreadStart{id, entry, arg, nm, stack_bytes, joinable};
+    const int rc = ::pthread_create(
+        &h, &attr,
+        [](void* p) -> void* {
+            auto* a = static_cast<ThreadStart*>(p);
+            if (!a->name.empty()) gowc::linux_compat::set_thread_name(a->name.c_str());
+            {
+                std::lock_guard lk(g_thread_lock);
+                g_thread_ids[current_host_tid()] = a->tid;
+            }
+            u8* stack = static_cast<u8*>(gowc::arena::alloc_block(a->stack_bytes, 0x10000));
+            a->stack_lo = stack;
+            a->stack_hi = stack + a->stack_bytes;
+            g_arena_stack_lo = reinterpret_cast<uintptr_t>(a->stack_lo);
+            g_arena_stack_hi = reinterpret_cast<uintptr_t>(a->stack_hi);
+            gowc_call_on_stack(thread_body, a, a->stack_hi - 64);
+            g_arena_stack_lo = 0;
+            g_arena_stack_hi = 0;
+            gowc::arena::free_block(stack);
+            delete a;
+            return nullptr;
+        },
+        ts);
+    ::pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        delete ts;
+        std::lock_guard lk(g_thread_lock);
+        g_thread_prios.erase(id);
+        return CELL_EINVAL;
+    }
+    if (joinable) {
+        std::lock_guard lk(g_thread_lock);
+        g_thread_handles[id] = h;
+    }
+#endif
+    gowc::log("[ps3] thread %llx '%s' created (%s)\n", (unsigned long long)id, nm.c_str(),
+              joinable ? "joinable" : "detached");
     return CELL_OK;
 }
 
@@ -443,6 +496,7 @@ s32 sys_ppu_thread_join(u64 thread_id, be<u64>* exit_value) {
     std::lock_guard lk(g_thread_lock);
     if (exit_value) *exit_value = g_thread_exit_values[thread_id];
     g_thread_exit_values.erase(thread_id);
+    g_thread_prios.erase(thread_id);
     return CELL_OK;
 }
 
@@ -535,21 +589,30 @@ s32 sys_process_is_stack(const void* p) {
 }
 
 #ifndef _WIN32
+// Linux: run any callback / SDK worker thread on a low-4GB arena stack so stack-local variables passed to
+// 32-bit addr_of() / bep<T> inside decompiled PS3 callbacks never abort with fatal_pointer_above_4g.
+void gowc_run_on_arena_stack(void (*fn)(void*), void* arg, u32 stack_bytes) {
+    const u32 sz = stack_bytes < 0x40000u ? 0x40000u : ((stack_bytes + 0xffffu) & ~0xffffu);
+    u8* stack = static_cast<u8*>(gowc::arena::alloc_block(sz, 0x10000));
+    const uintptr_t old_lo = g_arena_stack_lo, old_hi = g_arena_stack_hi;
+    g_arena_stack_lo = reinterpret_cast<uintptr_t>(stack);
+    g_arena_stack_hi = reinterpret_cast<uintptr_t>(stack + sz);
+    gowc_call_on_stack(fn, arg, stack + sz - 64);
+    g_arena_stack_lo = old_lo;
+    g_arena_stack_hi = old_hi;
+    gowc::arena::free_block(stack);
+}
+
 // Linux: main thread's OS stack lives at ~0x7fff... (above 4 GB). Switch main onto an 8 MB arena stack
 // so stack-local variables passed to 32-bit addr_of() / bep<T> fit below 4 GB.
 void gowc_run_main_on_arena_stack(int (*fn)(int, char**), int argc, char** argv, int* out_rc) {
     struct Ctx { int (*fn)(int, char**); int argc; char** argv; int* out_rc; } ctx{fn, argc, argv, out_rc};
-    constexpr u32 kMainStack = 8u << 20;
-    u8* stack = static_cast<u8*>(gowc::arena::alloc_block(kMainStack, 0x10000));
-    g_arena_stack_lo = reinterpret_cast<uintptr_t>(stack);
-    g_arena_stack_hi = reinterpret_cast<uintptr_t>(stack + kMainStack);
-    gowc_call_on_stack([](void* p) {
-        auto* c = static_cast<Ctx*>(p);
-        *c->out_rc = c->fn(c->argc, c->argv);
-    }, &ctx, stack + kMainStack - 64);
-    g_arena_stack_lo = 0;
-    g_arena_stack_hi = 0;
-    gowc::arena::free_block(stack);
+    gowc_run_on_arena_stack(
+        [](void* p) {
+            auto* c = static_cast<Ctx*>(p);
+            *c->out_rc = c->fn(c->argc, c->argv);
+        },
+        &ctx, 8u << 20);
 }
 #endif
 

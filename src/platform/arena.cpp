@@ -28,8 +28,10 @@
 namespace gowc {
 
 static FILE* g_log;
+static std::mutex g_log_lock;
 
 void log(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_log_lock);
     if (!g_log) g_log = std::fopen("gowc.log", "w");
     va_list ap;
     va_start(ap, fmt);
@@ -104,6 +106,25 @@ static std::vector<std::pair<std::uintptr_t, std::uintptr_t>> g_regions;   // re
 static std::uintptr_t g_total;
 
 void init() {
+#ifdef _WIN32
+    // PC feature (issues #91, #99): GUI-subsystem executables do not pop up a CMD window on launch.
+    // Re-attach to a parent terminal when stdout/stderr are not already piped/redirected, or allocate a
+    // dedicated debug console when GOWC_CONSOLE=1 is explicitly set.
+    const char* con_env = std::getenv("GOWC_CONSOLE");
+    const bool want_console = con_env && *con_env && *con_env != '0';
+    const DWORD out_type = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
+    const DWORD err_type = GetFileType(GetStdHandle(STD_ERROR_HANDLE));
+    const bool redirected = (out_type != FILE_TYPE_UNKNOWN) || (err_type != FILE_TYPE_UNKNOWN);
+    if (want_console) {
+        if (AllocConsole()) {
+            std::freopen("CONOUT$", "w", stdout);
+            std::freopen("CONOUT$", "w", stderr);
+        }
+    } else if (!redirected && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        std::freopen("CONOUT$", "w", stdout);
+        std::freopen("CONOUT$", "w", stderr);
+    }
+#endif
     platform::exit_trace::install();
     // keep the first 64 MB and the last 16 MB below 4 GB for the system
     constexpr std::uintptr_t hi = 0xff000000, kMin = 64u << 20;

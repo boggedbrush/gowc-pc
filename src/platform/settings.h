@@ -26,7 +26,7 @@ enum Key {
     kUpscaler,        // 0 off, 1 NVIDIA DLSS, 2 AMD FSR
     kUpscaleMode,     // 0 native, 1 quality, 2 balanced, 3 performance, 4 ultra performance
     kSharpness,       // 0..10
-    kShowFps,         // (issue #59) 1: the frame rate at the picture's top left (F3 turns it on / off)
+    kShowFps,         // (issues #59, #79) 0 off, 1 small, 2 medium, 3 large at top left (F3 toggles off / on)
     kRenderHeight,    // (issue #51) 0: RenderScale; else the render resolution in lines (1080: 1080p, 1.5 x 720p), in
                       // place of RenderScale (file only: the Options row keeps its three values)
     // PC feature: the camera (platform/pc_camera.h). All at the game's own by default.
@@ -41,6 +41,10 @@ enum Key {
     // (PC feature) how hard the motors run while Vibration is on (sdk/pad.cpp cellPadSetActDirect): 0 Light, 1 Original
     // (the games' own levels), 2 Strong, 3 Max (default). In the file by name: VibrationStrength=Light|Original|Strong|Max
     kVibrationStrength,
+    // (PC feature, issue #79) FPS counter corner and digit colour (settings.ini FpsPosition, FpsColor)
+    kFpsPosition,     // 0 TopLeft, 1 TopRight, 2 BottomLeft, 3 BottomRight
+    kFpsColor,        // 0 Gold, 1 White, 2 Green, 3 Cyan
+    kExperimentalWarned,   // (PC feature) 1: user acknowledged the experimental camera/FOV warning pop-up
     kKeyCount
 };
 

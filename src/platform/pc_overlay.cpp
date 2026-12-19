@@ -49,10 +49,10 @@ void take_shown() {
 }
 
 
-// (issue #59) the frame rate counter (settings ShowFPS, F3): the flips of the last half second, as segment digits
-// (solid quads: nothing to bake, nothing drawn on the CPU) on a dark box at the picture's top left. Called once a
-// flip (icon_quads), so it counts the frames shown.
-int fps_quads(int h, Quad* out, int max) {
+// (issues #59, #79) the frame rate counter (settings ShowFPS, FpsPosition, FpsColor, F3): the flips of the last half
+// second, as segment digits (solid quads: nothing to bake, nothing drawn on the CPU) on a dark box in the chosen
+// corner. Called once a flip (icon_quads), so it counts the frames shown.
+int fps_quads(int w, int h, Quad* out, int max) {
     using clock = std::chrono::steady_clock;
     static clock::time_point t0 = clock::now();
     static int frames = 0, shown = 0;
@@ -63,13 +63,32 @@ int fps_quads(int h, Quad* out, int max) {
         frames = 0;
         t0 = clock::now();
     }
-    if (!settings::get(settings::kShowFps) || max <= 0) return 0;
+    const int fps_mode = settings::get(settings::kShowFps);
+    if (fps_mode <= 0 || max <= 0) return 0;
     char digits[8];
     const int nd = std::snprintf(digits, sizeof digits, "%d", std::clamp(shown, 0, 9999));
-    // a digit dh high, dh / 2 wide, segments dh / 8 thick; a gap of dh / 4
-    const float dh = std::max(12.0f, std::round(float(h) * 0.028f)), dw = std::round(dh * 0.5f), t = std::max(2.0f, std::round(dh / 8.0f));
-    const float gap = std::round(dh * 0.25f), pad = std::round(dh * 0.35f);
-    const float x0 = std::round(dh * 0.5f), y0 = std::round(dh * 0.5f);
+    // PC feature (issues #59, #79): adjustable FPS counter size (1 = Small, 2 = Medium, 3 = Large), corner, and color.
+    static constexpr float kScale[3] = {0.017f, 0.022f, 0.028f};
+    static constexpr float kMinH[3] = {10.0f, 11.0f, 12.0f};
+    const int idx = std::clamp(fps_mode - 1, 0, 2);
+    const float dh = std::max(kMinH[idx], std::round(float(h) * kScale[idx])), dw = std::round(dh * 0.5f);
+    const float t = std::max(2.0f, std::round(dh / 7.0f));
+    const float gap = std::max(2.0f, std::round(dh * 0.25f)), pad = std::max(4.0f, std::round(dh * 0.35f));
+    const float margin = std::round(dh * 0.6f);
+    const float text_w = nd * dw + (nd - 1) * gap;
+    const int corner = std::clamp(settings::get(settings::kFpsPosition), 0, 3);
+    const bool right = (corner == 1 || corner == 3);
+    const bool bottom = (corner == 2 || corner == 3);
+    const float x0 = right ? std::round(float(w) - margin - text_w) : margin;
+    const float y0 = bottom ? std::round(float(h) - margin - dh) : margin;
+    static constexpr float kColors[4][3] = {
+        {1.0f, 0.92f, 0.55f},   // Gold
+        {1.0f, 1.0f, 1.0f},     // White
+        {0.45f, 1.0f, 0.45f},   // Green
+        {0.45f, 0.95f, 1.0f},   // Cyan
+    };
+    const int ci = std::clamp(settings::get(settings::kFpsColor), 0, 3);
+    const float cr = kColors[ci][0], cg = kColors[ci][1], cb = kColors[ci][2];
     int n = 0;
     auto box = [&](float ax, float ay, float bx, float by, float r, float g, float b, float a) {
         if (n >= max) return;
@@ -79,13 +98,13 @@ int fps_quads(int h, Quad* out, int max) {
         q.r = r, q.g = g, q.b = b, q.a = a;
         q.solid = true;
     };
-    box(x0 - pad, y0 - pad, x0 + nd * dw + (nd - 1) * gap + pad, y0 + dh + pad, 0.0f, 0.0f, 0.0f, 0.6f);
+    box(x0 - pad, y0 - pad, x0 + text_w + pad, y0 + dh + pad, 0.0f, 0.0f, 0.0f, 0.72f);
     // segments a b c d e f g as bits 0..6
     static const unsigned char kSeg[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f};
     for (int k = 0; k < nd; ++k) {
         const unsigned m = kSeg[digits[k] - '0'];
         const float x = x0 + k * (dw + gap), y = y0, mid = y + std::round((dh - t) * 0.5f);
-        const float r = 1.0f, g = 0.92f, b = 0.55f, a = 1.0f;
+        const float r = cr, g = cg, b = cb, a = 1.0f;
         if (m & 0x01) box(x, y, x + dw, y + t, r, g, b, a);                        // a
         if (m & 0x02) box(x + dw - t, y, x + dw, mid + t, r, g, b, a);             // b
         if (m & 0x04) box(x + dw - t, mid, x + dw, y + dh, r, g, b, a);            // c
@@ -149,7 +168,7 @@ int icon_quads(int w, int h, Quad* out, int max) {
     g_stat_icons = g_ndraw;
     g_stat_maxpx = 0;
     if (pc_camera::hud_hidden()) return 0;             // (photo mode: no HUD, no prompts, no frame counter)
-    if (pc_menu::is_open() || g_icons_cpu) return fps_quads(h, out, max);   // (the controls screen covers the game and its icons)
+    if (pc_menu::is_open() || g_icons_cpu) return fps_quads(w, h, out, max);   // (the controls screen covers the game and its icons)
     const int set = bindings::icon_set();
     int n = 0;
     for (int k = 0; k < g_ndraw; ++k) {
@@ -210,7 +229,7 @@ int icon_quads(int w, int h, Quad* out, int max) {
         q.page = s.page;
         q.solid = false;
     }
-    return n + fps_quads(h, out + n, max - n);
+    return n + fps_quads(w, h, out + n, max - n);
 }
 
 static void draw_all(ui::Canvas& c, bool menu, bool texts, bool photo, bool trophy);
